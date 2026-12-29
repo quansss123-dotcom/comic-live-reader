@@ -1,0 +1,264 @@
+<!DOCTYPE html>
+<html lang="vi">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Comic Live Reader (AI Dịch & Đọc Truyện)</title>
+  <style>
+    :root {
+      --bg: #121212;
+      --card: #1e1e1e;
+      --text: #f0f0f0;
+      --accent: #4f9cf9;
+      --danger: #e74c3c;
+      --success: #2ecc71;
+    }
+    * { box-sizing: border-box; font-family: system-ui, -apple-system, sans-serif; }
+    body {
+      margin: 0; padding: 16px;
+      background: var(--bg); color: var(--text);
+      display: flex; flex-direction: column; align-items: center;
+    }
+    .container { width: 100%; max-width: 600px; display: flex; flex-direction: column; gap: 12px; }
+    h1 { font-size: 1.25rem; margin: 0; text-align: center; }
+    .card {
+      background: var(--card); border-radius: 12px; padding: 14px;
+      display: flex; flex-direction: column; gap: 10px;
+    }
+    label { font-size: 0.85rem; color: #bbb; }
+    input, select, button {
+      padding: 10px 12px; border-radius: 8px; border: 1px solid #333;
+      font-size: 0.95rem;
+    }
+    input, select { background: #2a2a2a; color: #fff; width: 100%; }
+    .btn-row { display: flex; gap: 8px; flex-wrap: wrap; }
+    button {
+      flex: 1; background: var(--accent); color: #fff; border: none;
+      font-weight: 600; cursor: pointer; min-width: 120px;
+    }
+    button:disabled { opacity: 0.5; cursor: not-allowed; }
+    button.stop { background: var(--danger); }
+    button.auto-on { background: var(--success); color: #000; }
+    video {
+      width: 100%; max-height: 280px; background: #000;
+      border-radius: 8px; object-fit: contain;
+    }
+    #output {
+      min-height: 90px; white-space: pre-wrap; line-height: 1.5;
+      background: #161616; padding: 12px; border-radius: 8px; font-size: 0.95rem;
+    }
+    .status { font-size: 0.8rem; color: #888; text-align: center; }
+  </style>
+</head>
+<body>
+  <div class="container">
+    <h1>📖 Comic Live Reader</h1>
+
+    <!-- Cấu hình API -->
+    <div class="card">
+      <label for="apiKey">Gemini API Key (lưu tại trình duyệt của bạn):</label>
+      <input type="password" id="apiKey" placeholder="Dán API Key từ Google AI Studio..." />
+      <div class="btn-row">
+        <div style="flex:1">
+          <label for="interval">Chu kỳ Auto-Live (giây):</label>
+          <input type="number" id="interval" value="8" min="3" max="60" />
+        </div>
+        <div style="flex:1">
+          <label for="rate">Tốc độ đọc:</label>
+          <input type="number" id="rate" value="1.1" min="0.6" max="2.0" step="0.1" />
+        </div>
+      </div>
+    </div>
+
+    <!-- Nguồn hình ảnh -->
+    <div class="card">
+      <video id="video" autoplay playsinline muted></video>
+      <canvas id="canvas" style="display:none;"></canvas>
+      <div class="btn-row">
+        <button id="btnCamera">📷 Mở Camera</button>
+        <button id="btnScreen">🖥️ Chia sẻ màn hình</button>
+        <button id="btnStopStream" class="stop">Tắt hình</button>
+      </div>
+    </div>
+
+    <!-- Điều khiển AI & Giọng đọc -->
+    <div class="card">
+      <div class="btn-row">
+        <button id="btnCapture">▶️ Dịch & Đọc ngay</button>
+        <button id="btnAuto">🔁 Bật Auto-Live</button>
+        <button id="btnStopSpeak" class="stop">⏹ Dừng đọc</button>
+      </div>
+      <div class="status" id="status">Sẵn sàng. Hãy dán API Key và mở Camera/Màn hình.</div>
+      <div id="output">Lời thoại dịch sẽ hiện ở đây...</div>
+    </div>
+  </div>
+
+  <script>
+    const apiKeyInput = document.getElementById('apiKey');
+    const intervalInput = document.getElementById('interval');
+    const rateInput = document.getElementById('rate');
+    const video = document.getElementById('video');
+    const canvas = document.getElementById('canvas');
+    const statusEl = document.getElementById('status');
+    const outputEl = document.getElementById('output');
+    const btnAuto = document.getElementById('btnAuto');
+
+    let stream = null;
+    let autoTimer = null;
+    let isBusy = false;
+
+    // Lưu API Key vào localStorage để không phải dán lại
+    apiKeyInput.value = localStorage.getItem('gemini_api_key') || '';
+    apiKeyInput.addEventListener('change', () => {
+      localStorage.setItem('gemini_api_key', apiKeyInput.value.trim());
+    });
+
+    function setStatus(msg) {
+      statusEl.textContent = msg;
+    }
+
+    function stopStream() {
+      if (stream) {
+        stream.getTracks().forEach(t => t.stop());
+        stream = null;
+        video.srcObject = null;
+      }
+      stopAuto();
+      setStatus('Đã tắt nguồn hình ảnh.');
+    }
+
+    // 1. Mở Camera (sau lưng điện thoại)
+    document.getElementById('btnCamera').onclick = async () => {
+      stopStream();
+      try {
+        stream = await navigator.mediaDevices.getUserMedia({
+          video: { facingMode: 'environment' }, audio: false
+        });
+        video.srcObject = stream;
+        setStatus('Đã mở Camera. Bấm "Dịch & Đọc ngay" hoặc "Bật Auto-Live".');
+      } catch (e) {
+        setStatus('Lỗi mở Camera: ' + e.message);
+      }
+    };
+
+    // 2. Chia sẻ màn hình (hỗ trợ trên Edge/Chrome desktop hoặc một số Android)
+    document.getElementById('btnScreen').onclick = async () => {
+      stopStream();
+      if (!navigator.mediaDevices || !navigator.mediaDevices.getDisplayMedia) {
+        setStatus('Trình duyệt điện thoại này không hỗ trợ chia sẻ màn hình web. Hãy dùng Camera hoặc trình duyệt trên PC.');
+        return;
+      }
+      try {
+        stream = await navigator.mediaDevices.getDisplayMedia({ video: true, audio: false });
+        video.srcObject = stream;
+        setStatus('Đang chia sẻ màn hình.');
+      } catch (e) {
+        setStatus('Lỗi chia sẻ màn hình: ' + e.message);
+      }
+    };
+
+    document.getElementById('btnStopStream').onclick = stopStream;
+
+    // 3. Đọc thành tiếng bằng Web Speech API
+    function speak(text) {
+      window.speechSynthesis.cancel();
+      const utter = new SpeechSynthesisUtterance(text);
+      utter.lang = 'vi-VN';
+      utter.rate = parseFloat(rateInput.value) || 1.1;
+      window.speechSynthesis.speak(utter);
+    }
+
+    document.getElementById('btnStopSpeak').onclick = () => {
+      window.speechSynthesis.cancel();
+      setStatus('Đã dừng đọc.');
+    };
+
+    // 4. Chụp khung hình & gửi Gemini API
+    async function captureAndTranslate() {
+      const apiKey = apiKeyInput.value.trim();
+      if (!apiKey) {
+        setStatus('Vui lòng nhập Gemini API Key trước!');
+        return;
+      }
+      if (!stream || !video.videoWidth) {
+        setStatus('Chưa có hình ảnh từ Camera hoặc Màn hình!');
+        return;
+      }
+      if (isBusy) return;
+
+      isBusy = true;
+      setStatus('Đang chụp và nhờ AI đọc khung truyện...');
+
+      // Vẽ khung hình hiện tại lên canvas (giảm độ phân giải để gửi nhanh & tiết kiệm mạng)
+      const maxW = 1024;
+      const scale = Math.min(1, maxW / video.videoWidth);
+      canvas.width = video.videoWidth * scale;
+      canvas.height = video.videoHeight * scale;
+      const ctx = canvas.getContext('2d');
+      ctx.drawImage(video, 0, 0, canvas.width, canvas.height);
+
+      const base64Data = canvas.toDataURL('image/jpeg', 0.75).split(',')[1];
+
+      const prompt =
+        "Bạn là người đọc truyện tranh. Hãy đọc toàn bộ lời thoại trong ảnh theo đúng thứ tự khung tranh. " +
+        "Nếu là tiếng nước ngoài (Trung, Anh, Nhật, Hàn), hãy dịch sang tiếng Việt tự nhiên, dễ nghe. " +
+        "Chỉ trả về lời thoại đã dịch để đọc thành tiếng, không giải thích dài dòng. Nếu không có chữ nào, trả về: Không có lời thoại.";
+
+      try {
+        const url = `https://generativelanguage.googleapis.com/v1beta/models/gemini-2.0-flash:generateContent?key=${encodeURIComponent(apiKey)}`;
+        const res = await fetch(url, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            contents: [{
+              parts: [
+                { text: prompt },
+                { inline_data: { mime_type: 'image/jpeg', data: base64Data } }
+              ]
+            }]
+          })
+        });
+
+        const data = await res.json();
+        if (data.error) throw new Error(data.error.message);
+
+        const text = data.candidates?.[0]?.content?.parts?.[0]?.text?.trim() || 'Không nhận diện được chữ.';
+        outputEl.textContent = text;
+        setStatus('Đã dịch xong! Đang đọc...');
+        if (text !== 'Không có lời thoại.') {
+          speak(text);
+        }
+      } catch (err) {
+        setStatus('Lỗi API: ' + err.message);
+      } finally {
+        isBusy = false;
+      }
+    }
+
+    document.getElementById('btnCapture').onclick = captureAndTranslate;
+
+    // 5. Chế độ Auto-Live (lặp lại theo chu kỳ)
+    function stopAuto() {
+      if (autoTimer) {
+        clearInterval(autoTimer);
+        autoTimer = null;
+      }
+      btnAuto.textContent = '🔁 Bật Auto-Live';
+      btnAuto.classList.remove('auto-on');
+    }
+
+    btnAuto.onclick = () => {
+      if (autoTimer) {
+        stopAuto();
+        setStatus('Đã tắt Auto-Live.');
+      } else {
+        const sec = Math.max(3, parseInt(intervalInput.value, 10) || 8);
+        btnAuto.textContent = '⏸ Đang Auto-Live...';
+        btnAuto.classList.add('auto-on');
+        captureAndTranslate();
+        autoTimer = setInterval(captureAndTranslate, sec * 1000);
+      }
+    };
+  </script>
+</body>
+</html>
